@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Lead Discovery Search</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="page-bg"></div>
+
+  <main class="container">
+    <header class="hero">
+      <div class="hero-content">
+        <div class="brand-row">
+          <span class="brand-badge">Lead Finder</span>
+          <span class="sheet-pill">Saves to <code>outputs/companies.csv</code></span>
+        </div>
+        <h1>Lead Discovery Search</h1>
+        <p>Configure your target niche, run the multi-source discovery pipeline, and inspect verified companies right here.</p>
+      </div>
+
+      <div class="hero-stats">
+        <div class="stat-card">
+          <span class="stat-label">Latest Run</span>
+          <strong class="stat-value" id="stat-latest">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Saved in Sheet</span>
+          <strong class="stat-value" id="stat-sheet">0</strong>
+        </div>
+        <div class="stat-card">
+          <span class="stat-label">Scored Leads</span>
+          <strong class="stat-value" id="stat-scored">0</strong>
+        </div>
+      </div>
+    </header>
+
+    <section class="card form-card">
+      <div class="card-title-row">
+        <h2>Search Parameters</h2>
+        <span class="card-hint">Runs Serper, Exa &amp; TheirStack in parallel rounds</span>
+      </div>
+
+      <form id="search-form" class="form-grid">
+        <div class="field">
+          <label for="industry">Industry</label>
+          <select id="industry" name="industry" required>
+            <option value="saas_tech">SaaS &amp; Tech</option>
+          </select>
+        </div>
+
+        <div class="field field-wide">
+          <label for="countries-trigger">Target Countries <span class="label-note">(<span id="selected-countries-count">3</span> selected)</span></label>
+          <div class="multiselect" id="countries-multiselect">
+            <div
+              class="multiselect-trigger"
+              id="countries-trigger"
+              tabindex="0"
+              role="combobox"
+              aria-expanded="false"
+              aria-haspopup="listbox"
+              aria-controls="countries-dropdown"
+            >
+              <div class="chips-container" id="selected-chips"></div>
+              <span class="multiselect-caret" aria-hidden="true">▾</span>
+            </div>
+
+            <div class="multiselect-dropdown hidden" id="countries-dropdown" role="listbox" aria-multiselectable="true">
+              <div class="multiselect-header">
+                <input
+                  type="text"
+                  id="countries-search"
+                  class="multiselect-search"
+                  placeholder="Search countries or regions..."
+                  aria-label="Search target countries"
+                />
+                <div class="multiselect-quick-actions">
+                  <button type="button" class="link-btn" id="countries-defaults-btn">Defaults</button>
+                  <button type="button" class="link-btn danger-link" id="countries-clear-btn">Clear</button>
+                </div>
+              </div>
+              <div class="multiselect-list" id="countries-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="target_count">Target Count</label>
+          <input id="target_count" name="target_count" type="number" min="1" max="500" value="20" required />
+        </div>
+
+        <div class="field">
+          <label for="employee_min">Min Employees</label>
+          <input id="employee_min" name="employee_min" type="number" min="1" value="50" required />
+        </div>
+
+        <div class="field">
+          <label for="employee_max">Max Employees</label>
+          <input id="employee_max" name="employee_max" type="number" min="1" value="1000" required />
+        </div>
+
+        <div class="field checkbox-field">
+          <label class="checkbox-label">
+            <input id="skip_existing" name="skip_existing" type="checkbox" />
+            <span>Skip domains already saved in sheet</span>
+          </label>
+        </div>
+
+        <div class="actions actions-row">
+          <button id="search-btn" type="submit" class="primary-btn">
+            <span id="search-spinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="search-btn-text">Start Search</span>
+          </button>
+          <button id="score-only-btn" type="button" class="secondary-action-btn">
+            <span id="score-spinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="score-btn-text">Run Only Scoring</span>
+          </button>
+          <button id="collect-contacts-btn" type="button" class="secondary-action-btn">
+            <span id="contacts-spinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="contacts-btn-text">Collect Contacts</span>
+          </button>
+          <button id="full-pipeline-btn" type="button" class="accent-btn">
+            <span id="full-spinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="full-btn-text">Run Full Pipeline</span>
+          </button>
+        </div>
+      </form>
+
+      <div id="status" class="status hidden" role="status"></div>
+    </section>
+
+    <section class="card results-card">
+      <div class="table-toolbar">
+        <div class="tabs" role="tablist">
+          <button id="tab-latest" type="button" class="tab active" role="tab">
+            Latest Search <span class="tab-count" id="latest-count">0</span>
+          </button>
+          <button id="tab-sheet" type="button" class="tab" role="tab">
+            Saved Sheet <span class="tab-count" id="sheet-count">0</span>
+          </button>
+          <button id="tab-scored" type="button" class="tab" role="tab">
+            Scored Leads <span class="tab-count" id="scored-count">0</span>
+          </button>
+        </div>
+
+        <div class="toolbar-right">
+          <input
+            id="company-search"
+            type="text"
+            class="filter-input"
+            placeholder="Search by company name..."
+            aria-label="Search by company name"
+          />
+          <select id="industry-filter" class="filter-select" aria-label="Filter by industry">
+            <option value="">All Industries</option>
+          </select>
+          <button id="refresh-sheet-btn" type="button" class="secondary-btn">Refresh Sheet</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="results-table">
+          <thead id="results-head">
+            <tr>
+              <th>#</th>
+              <th>Company</th>
+              <th>Website</th>
+              <th>Country</th>
+              <th>City</th>
+              <th>Industry</th>
+              <th>Type</th>
+              <th>Founded</th>
+              <th>Employees</th>
+              <th>Source</th>
+              <th>Description</th>
+            </tr>
+          </thead>
+          <tbody id="results-body">
+            <tr>
+              <td colspan="11" class="empty-cell">No results yet. Fill the inputs above and click Start Search.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

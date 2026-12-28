@@ -1,0 +1,30 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Environment variables / secrets
+.env
+.env.*
+!.env.example
+
+# Logs and generated outputs
+logs/
+outputs/
+*.log
+
+# Test / tooling caches
+.pytest_cache/
+.coverage
+
+# OS / IDE files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
