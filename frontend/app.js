@@ -246,9 +246,8 @@ function renderScoredTable(rows, emptyMessage) {
       ? `${lead.total_raised_display} (${lead.latest_round_type || lead.funding_status})`
       : (lead.funding_status || "-");
     tr.appendChild(createTextCell(fundingText));
-    const contactsText = lead.decision_maker_emails
-      ? `${lead.decision_makers || ""} | ${lead.decision_maker_emails}`
-      : (lead.decision_makers || "-");
+    const contactParts = [lead.decision_makers, lead.decision_maker_emails, lead.decision_maker_phones].filter(Boolean);
+    const contactsText = contactParts.length ? contactParts.join(" | ") : "-";
     tr.appendChild(createTextCell(contactsText, "desc-cell"));
     tr.appendChild(createTextCell(lead.score_summary, "desc-cell"));
     resultsBody.appendChild(tr);
@@ -629,7 +628,7 @@ collectContactsBtn.addEventListener("click", async () => {
       body: JSON.stringify({
         limit: 0,
         max_per_company: 2,
-        include_phone: false,
+        include_phone: true,
         skip_existing: true,
       }),
     });
@@ -650,8 +649,9 @@ collectContactsBtn.addEventListener("click", async () => {
 
     activeTab = "scored";
     await loadSavedSheet();
+    const phoneCount = typeof data.total_phones === "number" ? data.total_phones : 0;
     showStatus(
-      `Collected ${data.total_contacts} decision makers across ${data.total_companies} KEEP companies. Updated outputs/scored.csv & outputs/scored.xlsx.`,
+      `Collected ${data.total_contacts} decision makers (${phoneCount} phones) across ${data.total_companies} KEEP companies. Updated outputs/scored.csv & outputs/scored.xlsx.`,
       "success"
     );
   } catch (err) {

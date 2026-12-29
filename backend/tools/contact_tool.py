@@ -19,9 +19,21 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 TOMBA_BASE_URL = "https://api.tomba.io/v1"
 HUNTER_EMAIL_FINDER_URL = "https://api.hunter.io/v2/email-finder"
 APOLLO_PEOPLE_MATCH_URL = "https://api.apollo.io/api/v1/people/match"
+FULLENRICH_BULK_URL = "https://app.fullenrich.com/api/v2/contact/enrich/bulk"
 
 # Tomba free tier enforces ~1 req/sec; keep a safe sequential gap between requests.
 TOMBA_PACE_SECONDS = 1.2
+# FullEnrich bulk enrichment runs asynchronously (typically 30-90s per batch).
+FULLENRICH_POLL_INTERVAL_SECONDS = 15.0
+FULLENRICH_MAX_WAIT_SECONDS = 180.0
+FULLENRICH_BATCH_SIZE = 100
+FULLENRICH_TERMINAL_STATUSES = {
+    "FINISHED",
+    "CREDITS_INSUFFICIENT",
+    "CANCELED_CREDITS_EXHAUSTED",
+    "FAILED",
+    "CANCELED",
+}
 
 DECISION_MAKER_TITLES = (
     "CEO", "Founder", "Co-Founder", "COO", "CTO",
@@ -469,6 +481,192 @@ async def apollo_match_person(
     finally:
         if owns_client:
             await http.aclose()
+
+
+def _extract_fullenrich_phone(contact_payload: dict) -> tuple[Optional[str], Optional[str]]:
+    """Pick the best phone number and line type from a FullEnrich contact_info payload."""
+    # Prefer FullEnrich's top ownership-checked pick (dict in v2, string in some older shapes).
+    most_probable = contact_payload.get("most_probable_phone")
+    if isinstance(most_probable, dict):
+        number = str(most_probable.get("number") or "").strip()
+        if number:
+            line_type = str(most_probable.get("line_type") or most_probable.get("type") or "").strip().upper()
+            return number, line_type or "MOBILE"
+    elif isinstance(most_probable, str) and most_probable.strip():
+        return most_probable.strip(), "MOBILE"
+
+    # Fall back to phones[] while skipping confirmed ownership mismatches.
+    phones = contact_payload.get("phones") or []
+    best_number: Optional[str] = None
+    best_type: Optional[str] = None
+    for entry in phones:
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("ownership_match") or "").strip().upper() == "MISMATCH":
+            continue
+        number = str(entry.get("number") or "").strip()
+        if not number:
+            continue
+        line_type = str(entry.get("line_type") or entry.get("type") or "").strip().upper() or "UNKNOWN"
+        if line_type == "MOBILE":
+            return number, line_type
+        if not best_number:
+            best_number = number
+            best_type = line_type
+
+    return best_number, best_type
+
+
+async def fullenrich_find_phones_batch(
+    leads: list[LeadContacts],
+    api_key: Optional[str] = None,
+    poll_interval_sec: float = FULLENRICH_POLL_INTERVAL_SECONDS,
+    max_wait_sec: float = FULLENRICH_MAX_WAIT_SECONDS,
+    client: Optional[httpx.AsyncClient] = None,
+) -> int:
+    """
+    Batch phone enrichment via FullEnrich API v2 (POST bulk + GET polling).
+    Only submits decision makers missing a phone number (0 credits charged on misses).
+    Mutates LeadContacts in place and returns the count of newly found phone numbers.
+    """
+    key = (api_key or os.getenv("FULLENRICH_API_KEY") or "").strip()
+    if not key:
+        logger.warning("[contacts:fullenrich] FULLENRICH_API_KEY not set; skipping phone enrichment")
+        return 0
+
+    targets: list[tuple[int, int, LeadContacts, DecisionMakerContact]] = []
+    for lead_idx, lead in enumerate(leads):
+        for dm_idx, dm in enumerate(lead.decision_makers):
+            if dm.phone:
+                continue
+            has_linkedin = bool(dm.linkedin_url)
+            has_name_and_domain = bool(dm.first_name and dm.last_name and lead.domain)
+            if has_linkedin or has_name_and_domain:
+                targets.append((lead_idx, dm_idx, lead, dm))
+
+    if not targets:
+        return 0
+
+    headers = {
+        "Authorization": f"Bearer {key}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    found_count = 0
+    owns_client = client is None
+    http = client or httpx.AsyncClient(timeout=30.0)
+
+    try:
+        for start in range(0, len(targets), FULLENRICH_BATCH_SIZE):
+            chunk = targets[start : start + FULLENRICH_BATCH_SIZE]
+            payload_items = []
+            for lead_idx, dm_idx, lead, dm in chunk:
+                item: dict = {
+                    "enrich_fields": ["contact.phones"],
+                    "custom": {"ref": f"{lead_idx}:{dm_idx}"},
+                }
+                if dm.first_name:
+                    item["first_name"] = dm.first_name
+                if dm.last_name:
+                    item["last_name"] = dm.last_name
+                if lead.domain:
+                    item["domain"] = lead.domain
+                if lead.company_name:
+                    item["company_name"] = lead.company_name
+                if dm.linkedin_url:
+                    item["linkedin_url"] = dm.linkedin_url
+                payload_items.append(item)
+
+            submit_resp = await http.post(
+                FULLENRICH_BULK_URL,
+                headers=headers,
+                json={"name": "VE Lead Phone Enrichment", "data": payload_items},
+            )
+            if submit_resp.status_code not in (200, 201, 202):
+                err = f"http_{submit_resp.status_code}"
+                logger.warning(
+                    "[contacts:fullenrich] bulk submit failed HTTP %d: %s",
+                    submit_resp.status_code,
+                    submit_resp.text[:300],
+                )
+                for lead_idx, _, lead, _ in chunk:
+                    lead.errors["fullenrich_phone"] = err
+                break
+
+            enrichment_id = (submit_resp.json() or {}).get("enrichment_id")
+            if not enrichment_id:
+                logger.warning("[contacts:fullenrich] missing enrichment_id in response")
+                for _, _, lead, _ in chunk:
+                    lead.errors["fullenrich_phone"] = "missing_enrichment_id"
+                break
+
+            logger.info(
+                "[contacts:fullenrich] submitted %d contacts (enrichment_id=%s); polling...",
+                len(chunk),
+                enrichment_id,
+            )
+
+            # Poll until FullEnrich finishes the async waterfall (polling itself costs 0 credits).
+            elapsed = 0.0
+            result_data: dict = {}
+            while True:
+                poll_resp = await http.get(f"{FULLENRICH_BULK_URL}/{enrichment_id}", headers=headers)
+                # FullEnrich returns HTTP 402 with the full partial JSON body when credits run low.
+                if poll_resp.status_code not in (200, 402):
+                    logger.warning("[contacts:fullenrich] poll HTTP %d for %s", poll_resp.status_code, enrichment_id)
+                    break
+
+                result_data = poll_resp.json() or {}
+                status = str(result_data.get("status") or "").upper()
+                if status in FULLENRICH_TERMINAL_STATUSES:
+                    logger.info("[contacts:fullenrich] enrichment %s status=%s", enrichment_id, status)
+                    if status in ("CREDITS_INSUFFICIENT", "CANCELED_CREDITS_EXHAUSTED"):
+                        for _, _, lead, _ in chunk:
+                            lead.errors.setdefault("fullenrich_phone", "credits_insufficient")
+                    break
+
+                if elapsed >= max_wait_sec:
+                    logger.warning("[contacts:fullenrich] timed out waiting for %s (last status=%s)", enrichment_id, status)
+                    for _, _, lead, _ in chunk:
+                        lead.errors["fullenrich_phone"] = f"timeout_{status or 'pending'}"
+                    break
+
+                await asyncio.sleep(poll_interval_sec)
+                elapsed += poll_interval_sec
+
+            rows = result_data.get("datas") or result_data.get("data") or []
+            for row in rows:
+                custom = row.get("custom") or {}
+                ref = str(custom.get("ref") or "")
+                if ":" not in ref:
+                    continue
+                try:
+                    lead_idx_str, dm_idx_str = ref.split(":", 1)
+                    lead_idx, dm_idx = int(lead_idx_str), int(dm_idx_str)
+                except ValueError:
+                    continue
+
+                contact_payload = row.get("contact") or row.get("contact_info") or {}
+                phone, phone_type = _extract_fullenrich_phone(contact_payload)
+                if not phone:
+                    continue
+
+                dm = leads[lead_idx].decision_makers[dm_idx]
+                leads[lead_idx].decision_makers[dm_idx] = dm.model_copy(
+                    update={
+                        "phone": phone,
+                        "phone_type": phone_type or "UNKNOWN",
+                        "phone_source": "fullenrich",
+                    }
+                )
+                found_count += 1
+    except Exception as exc:
+        logger.warning("[contacts:fullenrich] error: %s", exc)
+    finally:
+        if owns_client:
+            await http.aclose()
+
+    return found_count
 
 
 async def collect_contacts_for_company(

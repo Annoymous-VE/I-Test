@@ -65,7 +65,7 @@ class ContactsRequest(BaseModel):
 
     limit: int = Field(default=0, ge=0, le=200)
     max_per_company: int = Field(default=2, ge=1, le=5)
-    include_phone: bool = False
+    include_phone: bool = True
     skip_existing: bool = True
 
 

@@ -7,7 +7,11 @@ from unittest.mock import AsyncMock, patch
 
 from schemas.contacts import DecisionMakerContact, LeadContacts
 from tools.contact_storage import load_keep_leads, save_contacts_outputs
-from tools.contact_tool import collect_contacts_for_company
+from tools.contact_tool import (
+    _extract_fullenrich_phone,
+    collect_contacts_for_company,
+    fullenrich_find_phones_batch,
+)
 
 
 class TestContactsPipeline(unittest.TestCase):
@@ -122,6 +126,112 @@ class TestContactsPipeline(unittest.TestCase):
                 rows = list(csv.DictReader(f))
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["email"], "jane@acme.io")
+
+    def test_extract_fullenrich_phone_prefers_mobile(self):
+        v2_payload = {
+            "most_probable_phone": {
+                "number": "+1 425-786-8281",
+                "line_type": "MOBILE",
+                "ownership_match": "CONFIRMED",
+            },
+            "phones": [
+                {"number": "+1 765-521-3688", "line_type": "LANDLINE"},
+                {"number": "+1 765-465-5218", "line_type": "MOBILE", "ownership_match": "MISMATCH"},
+                {"number": "+1 425-786-8281", "line_type": "MOBILE", "ownership_match": "CONFIRMED"},
+            ],
+        }
+        self.assertEqual(_extract_fullenrich_phone(v2_payload), ("+1 425-786-8281", "MOBILE"))
+        # Fallback skips MISMATCH entries.
+        mismatch_only = {
+            "most_probable_phone": None,
+            "phones": [
+                {"number": "+1 765-465-5218", "line_type": "MOBILE", "ownership_match": "MISMATCH"},
+                {"number": "+1 415-555-0199", "line_type": "LANDLINE"},
+            ],
+        }
+        self.assertEqual(_extract_fullenrich_phone(mismatch_only), ("+1 415-555-0199", "LANDLINE"))
+        self.assertEqual(_extract_fullenrich_phone({"most_probable_phone": "+491701234567"}), ("+491701234567", "MOBILE"))
+        self.assertEqual(_extract_fullenrich_phone({}), (None, None))
+
+    def test_fullenrich_find_phones_batch_updates_missing_only(self):
+        lead = LeadContacts(
+            company_name="Acme",
+            domain="acme.io",
+            tier="high",
+            total_score=14,
+            decision_makers=[
+                DecisionMakerContact(
+                    full_name="Jane Doe",
+                    first_name="Jane",
+                    last_name="Doe",
+                    linkedin_url="https://www.linkedin.com/in/janedoe",
+                    email="jane@acme.io",
+                ),
+                DecisionMakerContact(
+                    full_name="Already Has Phone",
+                    first_name="Bob",
+                    last_name="Ray",
+                    linkedin_url="https://www.linkedin.com/in/bobray",
+                    phone="+14155550001",
+                    phone_type="MOBILE",
+                    phone_source="manual",
+                ),
+            ],
+        )
+
+        class _FakeResp:
+            def __init__(self, status_code, body):
+                self.status_code = status_code
+                self._body = body
+                self.text = str(body)
+
+            def json(self):
+                return self._body
+
+        fake_client = AsyncMock()
+        fake_client.post.return_value = _FakeResp(200, {"enrichment_id": "enr-123"})
+        # Simulate FullEnrich returning HTTP 402 CREDITS_INSUFFICIENT with partial results.
+        fake_client.get.side_effect = [
+            _FakeResp(200, {"status": "IN_PROGRESS", "data": []}),
+            _FakeResp(
+                402,
+                {
+                    "status": "CREDITS_INSUFFICIENT",
+                    "data": [
+                        {
+                            "custom": {"ref": "0:0"},
+                            "contact_info": {
+                                "most_probable_phone": {
+                                    "number": "+14155550123",
+                                    "line_type": "MOBILE",
+                                    "ownership_match": "CONFIRMED",
+                                },
+                                "phones": [{"number": "+14155550123", "line_type": "MOBILE"}],
+                            },
+                        }
+                    ],
+                },
+            ),
+        ]
+
+        found = asyncio.run(
+            fullenrich_find_phones_batch(
+                [lead],
+                api_key="test-key",
+                poll_interval_sec=0,
+                max_wait_sec=5,
+                client=fake_client,
+            )
+        )
+        self.assertEqual(found, 1)
+        # Only the contact missing a phone should be submitted.
+        sent_data = fake_client.post.call_args.kwargs["json"]["data"]
+        self.assertEqual(len(sent_data), 1)
+        self.assertEqual(sent_data[0]["enrich_fields"], ["contact.phones"])
+        self.assertEqual(lead.decision_makers[0].phone, "+14155550123")
+        self.assertEqual(lead.decision_makers[0].phone_type, "MOBILE")
+        self.assertEqual(lead.decision_makers[0].phone_source, "fullenrich")
+        self.assertEqual(lead.decision_makers[1].phone, "+14155550001")
 
 
 if __name__ == "__main__":

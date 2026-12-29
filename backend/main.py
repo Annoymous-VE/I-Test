@@ -3,7 +3,7 @@ import asyncio
 import logging
 
 from tools.contact_storage import load_existing_contact_domains, load_keep_leads, save_contacts_outputs
-from tools.contact_tool import collect_contacts_for_company
+from tools.contact_tool import collect_contacts_for_company, fullenrich_find_phones_batch
 from tools.enrichment_orchestrator import enrich_and_score_leads
 from tools.enrichment_storage import load_companies_from_csv, load_scored_domains, merge_contacts_into_scored
 from tools.query_generator import generate_source_queries
@@ -153,7 +153,7 @@ async def run_enrichment_pipeline(
 async def run_contacts_pipeline(
     limit: int = 0,
     max_per_company: int = 2,
-    include_phone: bool = False,
+    include_phone: bool = True,
     skip_existing: bool = True,
 ) -> dict:
     """Discover and enrich decision makers ONLY for KEEP - HIGH and KEEP - MEDIUM leads."""
@@ -207,7 +207,8 @@ async def run_contacts_pipeline(
             tier=tier,
             total_score=total_score,
             max_per_company=max_per_company,
-            include_phone=include_phone,
+            # Phone lookup runs once as a single FullEnrich batch after discovery.
+            include_phone=False,
         )
         results.append(lead_contacts)
         logger.info(
@@ -219,12 +220,18 @@ async def run_contacts_pipeline(
             lead_contacts.errors or "none",
         )
 
+    phones_found = 0
+    if include_phone and results:
+        phones_found = await fullenrich_find_phones_batch(results)
+        logger.info("FullEnrich phone enrichment completed | phones_found=%d", phones_found)
+
     csv_path, json_path, xlsx_path = save_contacts_outputs(results)
     updated_scored = merge_contacts_into_scored()
     total_contacts = sum(len(r.decision_makers) for r in results)
     logger.info(
-        "Saved %d decision makers across %d companies -> %s | %s (updated %d rows in scored.csv / scored.xlsx)",
+        "Saved %d decision makers (%d phones) across %d companies -> %s | %s (updated %d rows in scored.csv / scored.xlsx)",
         total_contacts,
+        phones_found,
         len(results),
         csv_path,
         xlsx_path,
@@ -238,6 +245,7 @@ async def run_contacts_pipeline(
         "time": time_str,
         "total_companies": len(results),
         "total_contacts": total_contacts,
+        "total_phones": phones_found,
         "updated_scored_rows": updated_scored,
         "skipped_existing": skipped_count,
         "contacts_csv": str(csv_path),
@@ -272,7 +280,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--contacts", action="store_true", help="Find decision makers for KEEP-HIGH and KEEP-MEDIUM leads")
     parser.add_argument("--contacts-limit", type=int, default=0, help="Max KEEP companies to enrich (0 for all)")
     parser.add_argument("--max-per-company", type=int, default=2, help="Max decision makers per KEEP company")
-    parser.add_argument("--include-phone", action="store_true", help="Also run Tomba phone-finder (5 credits/hit)")
+    parser.add_argument("--no-phone", action="store_true", help="Skip FullEnrich phone enrichment during --contacts")
+    parser.add_argument("--include-phone", action="store_true", help="Deprecated no-op; phone enrichment is now enabled by default")
     parser.add_argument("--refresh-contacts", action="store_true", help="Re-run even for domains already in contacts.json")
     return parser.parse_args()
 
@@ -288,7 +297,7 @@ if __name__ == "__main__":
             run_contacts_pipeline(
                 limit=args.contacts_limit,
                 max_per_company=args.max_per_company,
-                include_phone=args.include_phone,
+                include_phone=not args.no_phone,
                 skip_existing=not args.refresh_contacts,
             )
         )
